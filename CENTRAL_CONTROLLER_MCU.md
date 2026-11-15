@@ -1,190 +1,140 @@
-# Central Controller Housekeeping & Torso IMU MCU Architecture
+# Central Controller Power Supervisor & Host Bridge MCU Architecture
 
 **Component**: `U_MCU1` on `CentralController` PCB  
-**Part Number**: Puya `PY32F003F18U6` (`32-bit ARM Cortex-M0+` @ $24–32\text{ MHz}$, $64\text{ kB}$ Flash, $8\text{ kB}$ SRAM, `QFN-20` $3\times 3\text{ mm}$)  
-**Programming Interface**: 6-Pad `Tag-Connect TC2030-IDC-NL` (`J_SWD_CC`)  
+**Part Number**: STMicroelectronics `STM32G431CBU6` (`32-bit ARM Cortex-M4` w/ hardware `UCPD1` USB-PD PHY, LCSC `C529355`)  
+**Programming / Debug Interfaces**: `Tag-Connect TC2030` (`J_SWD1`: `PA13`/`PA14` SWDIO/SWCLK) & Debug UART Header (`J_DBG1`: `PA2` `MCU_TX_DEBUG`)
 
 ---
 
-## 1. Role of the Central Controller MCU (and Why `PY32F003F18U6` Replaced `ESP32-C5`)
+## 1. Role of `U_MCU1` (`STM32G431CBU6`)
 
-Earlier architectural iterations considered an `ESP32-C5` on the Central Controller. However, because wireless communication and full-body 3D skeletal kinematics are handled by the high-performance Android Phone (connected via USB-C to the `FTDI FT2232H`), a bulky Wi-Fi SoC on the Central Controller was redundant.
+Switching from earlier candidate MCUs (`ESP32-C5`, `PY32F003F18U6`) and standalone PD ICs (`HUSB238A` / `TPS25751D`) to **`STM32G431CBU6`** unifies USB-PD 3.1 negotiation and system power supervision into one controller:
 
-Replacing the `ESP32-C5` with the exact same **$3\times 3\text{ mm}$ `PY32F003F18U6`** used on every `TriangleNode` and `IMUNode` achieves **100% MCU BOM and toolchain unification** across the entire project while providing dedicated, deterministic real-time hardware control for four critical Central Controller functions:
-
-1. **Instant-On USB-PD 3.1 EPR Negotiation & Keep-Alive (`< 2 ms` Cold Boot)**:
-   - Unlike the ECP5 FPGA (which takes $\sim 50–100\text{ ms}$ to load its bitstream from SPI Flash), the `PY32F003F18U6` wakes from internal HSI in **$< 1.5\text{ ms}$** as soon as a USB-PD power bank is plugged in.
-   - It immediately configures the **`HUSB239` / `TPS26750` USB-PD 3.1 EPR Sink Controller** over `I2C1` to negotiate the highest available voltage/power contract ($20\text{V} @ 3.25\text{A} = 65\text{W}$ up to $48\text{V} @ 5\text{A} = 240\text{W}$ Extended Power Range) and maintains the mandatory USB-PD 3.1 EPR keep-alive watchdog.
-2. **GaN Buck Current Monitoring, Fast Hardware OCP (`BUCK_IMON`), & Dynamic Voltage Scaling (DVS)**:
-   - Continuously samples the analog current-sense output (`BUCK_IMON`) of the 3-phase **`TI LMG708B0` 48V-to-5V GaN Buck Stage** via its 12-bit hardware ADC (`PA0`) at $20\text{ kHz}$ ($50\,\mu\text{s}$ loop).
-   - Provides a sub-100 µs hardware safety clamp (`FAST_THROTTLE` / `GLOBAL_LED_DE` override) if an anomalous surge ever threatens to trip the USB-PD power bank's internal over-current fuse.
-   - **Closed-Loop Dynamic Voltage Scaling (DVS, $3.5\text{V}–5.0\text{V}$)**: Dynamically adjusts the GaN buck converter output voltage in fine $25\text{ mV}$ increments via `I2C1` (driving an onboard I2C voltage trim DAC / digital potentiometer injected into the buck feedback node). By tracking the worst-case voltage sag reported by the tail nodes at the ends of all 70 chains, the MCU minimizes the voltage drop across the 1010 LEDs' internal linear drivers, slashing fabric heat dissipation by over $55\%$ while ensuring no node drops below the $3.5\text{V}$ compliance floor.
-3. **Torso Reference IMU Polling (`LSM6DSV16X` `U_IMU1`)**:
-   - Polls the Central Controller's onboard **Torso Reference IMU (`LSM6DSV16X`)** over 4-wire `SPI1` (`PA4..PA7`) at **$200–400\text{ Hz}$**, running the exact same `lsm6dsv16x_spi.c` driver and `SFLP` quaternion fusion configuration as the 4 sleeve `IMUNode` boards.
-   - Because the Central Controller is mounted rigidly to the wearer's chest/back torso, this 5th IMU provides the root coordinate frame ($\mathbf{q}_{\text{torso}}$) against which the 4 arm/wrist `IMUNode` quaternions are referenced!
-4. **High-Speed Telemetry & Power Contract Bridge to FPGA**:
-   - Streams a compact 24-byte status & quaternion frame to the ECP5 FPGA over `USART1` (`3.0 Mbps`) at **$200–400\text{ Hz}$**, delivering both the Torso IMU quaternion and the active power supply budget (`VBUS_MV`, `IBUS_MA`, `BUCK_IMON_MA`, `PCB_TEMP_C`) so the FPGA can update `GLOB_SCALE` and forward the full 5-IMU body pose to the Phone over USB.
+1. **Immediate Cold-Boot Wake-Up & Native USB-PD Negotiation (`UCPD1` + Dead-Battery `Rd`)**:
+   - Regardless of which input port is plugged in first (`J_USBC_PD1`, `J_XT1`, `J_5V_EXT1`, or `J_USBC_DATA1`), passive HV Schottky ORing (`D_LDO_OR1` `+48V_XT60` and `D_LDO_OR2` `+5V_FPGA` of `DFLS2100-7` into `U_3V3_BUCK1` `TPSM5601R5SRDAR`, backed by low-drop 5 V ideal diodes `U_SYS_OR1..3` `MAX40203AUK+T` into `+5V_FPGA`) brings up `+3.3V_ALWAYSON` and wakes `U_MCU1` immediately while `U_BUCK1` stays hardware-disabled (`BUCK_EN` held LOW by `100 kΩ` pull-down).
+   - For dead-battery USB-C PD cold boot (`J_USBC_PD1` alone): when `+3.3V_ALWAYSON = 0 V`, `U_TPD1` (`TPD4S480RUKR`, `VPWR = 0`) asserts internal `Rd` via `RPD_G1/RPD_G2` (`PD_C_CC1/2`) and `U_PD_IDEAL1` (`EN` tied directly to `ANODE` `+48V_USB_PD`) turns on `Q_PD1` autonomously to feed `U_3V3_BUCK1`. Once `3.3 V` rises, `U_TPD1` releases internal `Rd` and `U_MCU1` sustains `Rd` via hardware dead-battery pins `PA9`/`PA10` (`UCPD1_DBCC1/DBCC2`, tied directly to `PB6`/`PB4` `PD_CC1/PD_CC2`) until firmware enables active `UCPD1` `Rd` and calls `HAL_PWREx_DisableUCPDDeadBattery()`.
+   - Monitors `PD_FLT_N` (`PB9`) and USB 2.0 FS `PD_USB_DP/DM` (`PA12`/`PA11`).
+2. **Tri-Source Power Arbitration & Back-Feed Prevention**:
+   - Arbitrates `BUCK_EN` (`PA7` -> `U_BUCK1` `LM5137F-Q1`) across XT60, USB-PD (`U_PD_IDEAL1` handles forward conduction & `< 1 µs` reverse blocking autonomously in hardware), and `J_5V_EXT1` while monitoring `PD_VBUS_SENSE` (`PA3`), `VBUS_XT60_SENSE` (`PB1`), `EXT_5V_SENSE` (`PA1`), and `EXT_5V_FAULT` (`PA4` <- `U_SAFE1` `LTC4365DDB`).
+   - Full source-arbitration rules and plug-in order scenarios are documented in [`POWER_MANAGEMENT_FLOWCHART.md`](../LEDJacket_PCB/CentralController/POWER_MANAGEMENT_FLOWCHART.md).
+3. **Output Current Telemetry & Dynamic Voltage Scaling (DVS)**:
+   - Samples `LED_IOUT_SENSE` (`PB11`, fed by `U_CURR1` `ACS772ECB-250U-PFF-T` through a `4.7k`/`10k` divider) plus `+5V_DIRECT_PROTECTED` (`PF0` `5V_LEDS_SENSE`) and `+5V_FPGA` (`PF1` `5V_FPGA_SENSE`).
+   - Adjusts `U_BUCK1` (`LM5137F-Q1`, `4.986 V` nominal, `f_SW = 250 kHz`/phase) output voltage directly using internal 12-bit buffered **`DAC1_OUT2` on `PA5`** (`DAC_VOUT` -> `R_DAC1 = 56 kΩ` -> `BUCK_FB`), removing external `U_DAC1`.
+4. **FPGA Telemetry & Control Bridge (`Colorlight_i9`)**:
+   - Communicates with the `Colorlight_i9` FPGA over `SPI` (`PB12..PB15` `MCU_FPGA_SPI_CS_N/SCK/MISO/MOSI`) with interrupt signaling via `PB2` (`FPGA_INT`), reporting negotiated power budgets, faults, and live current draw so the FPGA can scale global LED brightness (`ABL`).
 
 ---
 
-## 2. Pinout & Peripheral Allocation (`U_MCU1` `PY32F003F18U6`)
+## 2. Verified Pinout & Peripheral Allocation (`U_MCU1` `STM32G431CBU6`)
 
-```text
-                       +------------------------------+
-        I2C1_SDA / PB7 | 1                         20 | PB6 / I2C1_SCL (To HUSB239 / TPS26750)
-  FPGA_UART_TX / PF0   | 2                         19 | PF4 / BOOT0 (10k to GND)
-  FPGA_UART_RX / PF1   | 3                         18 | PF2 / NRST (To TC2030 J_SWD_CC)
-       BUCK_IMON / PA0 | 4 (ADC_IN0)               17 | PA14 / SWCLK (To TC2030 J_SWD_CC)
-   FAST_THROTTLE / PA1 | 5      PY32F003F18U6      16 | PA13 / SWDIO (To TC2030 J_SWD_CC)
-        IMU_INT1 / PA2 | 6      (QFN-20 3x3mm)     15 | PA12 / EXT_5V_SENSE (External 800W Supply)
-        PD_IRQ_N / PA3 | 7                         14 | PA7 / SPI1_MOSI (To Torso LSM6DSV16X)
-                   GND | 8                         13 | PA6 / SPI1_MISO (From Torso LSM6DSV16X)
-                 +3.3V | 9                         12 | PA5 / SPI1_SCK  (To Torso LSM6DSV16X)
-        SPI1_NSS / PA4 | 10                        11 | PB5 / BUCK_EN   (GaN Buck Stage Enable)
-                       +------------------------------+
-```
-
-| Pin | Signal Name | Peripheral | Connected Hardware | Function |
+| Pin | MCU Port | Net Name | Connected Hardware | Divider / Pull / Function |
 | :---: | :--- | :--- | :--- | :--- |
-| `4` | `BUCK_IMON` | `ADC_IN0` (`PA0`) | `TI LMG708B0` GaN Buck Sense | $20\text{ kHz}$ DMA ADC current measurement of the $+5.0\text{V}$ LED rail ($0..200\text{A}$ range). |
-| `5` | `FAST_THROTTLE` | `GPIO_Out` (`PA1`) | `Lattice ECP5` + `GLOBAL_LED_DE` | Asserted HIGH within $50\,\mu\text{s}$ if `BUCK_IMON` exceeds $95\%$ of negotiated PD limit. |
-| `6` | `IMU_INT1` | `EXTI2` (`PA2`) | `LSM6DSV16X` (`U_IMU1` Pin 4) | Rising-edge interrupt when a new 200/400 Hz `SFLP` Quaternion is ready in IMU FIFO. |
-| `7` | `PD_IRQ_N` | `EXTI3` (`PA3`) | `HUSB239` / `TPS26750` `INT#` | Active-low interrupt on USB-PD attach, detach, PDO contract change, or fault. |
-| `10,12..14` | `IMU_SPI_*` | `SPI1` (`PA4..PA7`) | `LSM6DSV16X` (`U_IMU1`) | $8\text{ MHz}$ 4-wire Mode 3 SPI bus for reading Torso IMU quaternions and linear acceleration. |
-| `11` | `BUCK_EN` | `GPIO_Out` (`PB5`) | `3x TI LMG708B0` Enable | Enables the high-power $+5\text{V}$ GaN buck stage only *after* USB-PD negotiation stabilizes. |
-| `15` | `EXT_5V_SENSE` | `GPIO_In` (`PA12`) | External $+5\text{V}$ Stage Jack | Detects when an external high-current $+5\text{V}$ ($800\text{W}+$) supply is connected. |
-| `1, 20` | `SYS_I2C_*` | `I2C1` (`PB6/PB7`) | `HUSB239`/`TPS26750` + Buck DVS Trim DAC | $400\text{ kHz}$ Fast-Mode I2C bus for USB-PD 3.1 EPR sink control and fine-increment ($25\text{ mV}$) GaN buck output voltage scaling ($3.5\text{V}–5.0\text{V}$). |
-| `2, 3` | `FPGA_UART_*` | `USART1` (`PF0/PF1`) | `Lattice ECP5` I/O Pins | $3.000\text{ Mbps}$ full-duplex UART link to the FPGA (`MCU_Telemetry_Bridge`). |
-| `16..19` | `SWD / NRST` | `SWD` (`PA13/14, PF2/4`)| `Tag-Connect TC2030-IDC-NL` | Factory / developer pogo-pin programming and live debugging. |
+| `5` | `PF0` | `5V_LEDS_SENSE` | `+5V_DIRECT_PROTECTED` | `10k / 10k` (`0.500×`) ADC sense of protected 5 V LED bus. |
+| `6` | `PF1` | `5V_FPGA_SENSE` | `+5V_FPGA` | `10k / 10k` (`0.500×`) ADC sense of Colorlight i9 logic 5 V rail (`~4.90 V -> 2.45 V`). |
+| `9` | `PA1` | `EXT_5V_SENSE` | `J_5V_EXT1` (`MR60PW-M` input) | `68k / 10k` (`0.1282×`, `5 V -> 0.641 V`) detects external 5 V PSU before `LTC4365` turn-on. |
+| `10` | `PA2` | `MCU_TX_DEBUG` | `J_DBG1` | Debug UART transmit (`TX`). |
+| `11` | `PA3` | `PD_VBUS_SENSE` | `+48V_USB_PD` (`J_USBC_PD1`) | `200k / 10k` (`1/21`, `5 V -> 0.238 V`, `48 V -> 2.286 V`) ADC sense of USB-C `VBUS`. |
+| `12` | `PA4` | `EXT_5V_FAULT` | `U_SAFE1` (`LTC4365DDB ~FAULT`) | Active-low fault input when `MR60` input trips OV/UV/reverse protection. |
+| `13` | `PA5` | `DAC_VOUT` | `R_DAC1` (`56 kΩ`) -> `BUCK_FB` | Internal `DAC1_OUT2` (12-bit buffered DAC) for `U_BUCK1` DVS trim (`U_DAC1` removed). |
+| `14` | `PA6` | `BUCK_PG` | `U_BUCK1` (`LM5137F-Q1 PG1+PG2`) | `10k` PU to `+3.3V_ALWAYSON`; open-drain Power-Good from both phases of `LM5137F-Q1`. |
+| `15` | `PA7` | `BUCK_EN` | `U_BUCK1` (`LM5137F-Q1 EN1+EN2`) | `100k` pull-down; enables both phases of the `300 W` dual-phase buck. |
+| `17` | `PB1` | `VBUS_XT60_SENSE` | `+48V_XT60` (`J_XT1` `XT60PW-M`) | `200k / 10k` (`1/21`, `48 V -> 2.286 V`) detects XT60 battery / HV PSU voltage. |
+| `18` | `PB2` | `FPGA_INT` | `Colorlight_i9` FPGA | Interrupt / handshake line to FPGA. |
+| `22` | `PB10` | `MCU_SYS_PG` | `U_SYS_BUCK1` (`TPSM5601R5SRDAR PG`) | `100k` PU to `+3.3V_ALWAYSON`; Power-Good status from `+5V_SYS_BUCK`. |
+| `25` | `PB11` | `LED_IOUT_SENSE` | `U_CURR1` (`ACS772ECB-250U-PFF-T`) | `4.7k / 10k` (`0.6803×`) scaled unidirectional `0..250 A` hall current sense (`+5V_ISH_LEDS`). |
+| `26..29` | `PB12..15` | `MCU_FPGA_SPI_*` | `Colorlight_i9` FPGA | `CS_N` (`PB12`), `SCK` (`PB13`), `MISO` (`PB14`), `MOSI` (`PB15`) SPI link to FPGA. |
+| `31, 32` | `PA9, PA10` | `PD_CC1, PD_CC2` | Tied to `PB6, PB4` (`UCPD1_DBCC1/2`) | Hardware dead-battery passive `Rd` paths; disabled in firmware via `HAL_PWREx_DisableUCPDDeadBattery()`. |
+| `33, 34` | `PA11, PA12` | `PD_USB_DM, PD_USB_DP` | `J_USBC_PD1` via `U_TPD1` | Native USB 2.0 FS `D-/D+` device interface on the PD port (`DFU`/telemetry). |
+| `37, 38` | `PA13, PA14` | `MCU_SWDIO, MCU_SWCLK` | `J_SWD1` (`TC2030`) | SWD programming & live debug. |
+| `39, 44` | `PA15, PB7` | `MCU_I2C_SCL, MCU_I2C_SDA` | `R_SCL_PU1` / `R_SDA_PU1` | Spare `I2C1` bus (`4.7k` pull-ups to `+3.3V_ALWAYSON`; `U_DAC1` removed). |
+| `40` | `PB3` | `NC` | Unconnected (`no_connect`) | Freed (`U_PD_IDEAL1` `EN` now tied directly to `ANODE` `+48V_USB_PD`; `R_PD_LS_PD1` removed). |
+| `41, 43` | `PB4, PB6` | `PD_CC2, PD_CC1` | `J_USBC_PD1` via `U_TPD1` | Hardware `UCPD1` CC1/CC2 lines protected by `TPD4S480RUKR`. |
+| `45` | `PB8` | `MCU_BOOT0` | Boot strap | `10k` pull-down (`BOOT0 = 0` normal Flash boot). |
+| `46` | `PB9` | `PD_FLT_N` | `U_TPD1` (`TPD4S480RUKR ~FLT`) | Active-low fault flag from USB-C CC/SBU/VBUS protection IC. |
+| *NC* | `PC13..15, PA0, PA8, PB0, PB3, PB5` | — | Unconnected | Reserved / spare pins. |
 
 ---
 
-## 3. Firmware Architecture ("All the Furniture Running on It")
+## 3. Firmware Architecture
 
-The Central Controller `PY32F003` runs a deterministic, zero-RTOS bare-metal firmware structured around three hardware interrupt priorities and a cooperative background housekeeping loop:
+The Central Controller `STM32G431CBU6` (`U_MCU1`) runs bare-metal (or RTOS-lite) deterministic firmware combining native `UCPD1` USB-PD negotiation (`DBCC1/2` cold-boot handoff), hardware-assisted source arbitration, fast ADC current supervision (`ACS772`), internal `DAC1_OUT2` DVS buck trimming (`PA5`), and SPI communication with the `Colorlight_i9` FPGA:
 
 ```mermaid
 flowchart LR
-    subgraph ISR_P0 ["Priority 0 (Highest): 20 kHz ADC Watchdog"]
-        ADC_DMA["ADC1 Continuous Conversion<br/>PA0 (BUCK_IMON) + Ch11 (Temp) + Ch12 (VREFINT)"]
-        OCP_CMP["Fast Current Comparator<br/>I_buck > 0.95 * I_limit?"]
+    subgraph ISR_P0 ["Priority 0: ADC Watchdog & Faults"]
+        ADC_DMA["ADC Continuous Scan<br/>PB11 LED_IOUT_SENSE + PA1 EXT_5V_SENSE +<br/>PA3 PD_VBUS_SENSE + PB1 VBUS_XT60_SENSE + PF0/PF1"]
+        OCP_CMP["Over-Current / Fault Check<br/>EXT_5V_FAULT / PD_FLT_N / BUCK_PG"]
         ADC_DMA --> OCP_CMP
-        OCP_CMP -- "Yes (<50 us)" --> THROT["Assert PA1 (FAST_THROTTLE)<br/>FPGA halves GLOB_SCALE"]
+        OCP_CMP -- "Limit or Fault" --> ARB_ACT["Drop BUCK_EN (PA7)<br/>Signal FPGA_INT (PB2) -> Throttle ABL"]
     end
 
-    subgraph ISR_P1 ["Priority 1: 200-400 Hz Torso IMU & FPGA Sync"]
-        EXTI_IMU["EXTI2 (PA2 IMU_INT1)<br/>or FPGA Sync Byte"]
-        SPI_READ["SPI1 DMA Burst Read (18 Bytes)<br/>LSM6DSV16X SFLP Quaternion + Accel"]
-        BUILD_PKT["Pack 24-Byte MCU_TO_FPGA Frame<br/>(Torso Quat + PD Contract + Buck I/T)"]
-        UART_DMA["USART1_TX DMA (3.0 Mbps)<br/>80 us transmission to FPGA"]
-        EXTI_IMU --> SPI_READ --> BUILD_PKT --> UART_DMA
+    subgraph ISR_P1 ["Priority 1: FPGA SPI Telemetry & Commands"]
+        FPGA_SPI["SPI Slave/Master (PB12..15)<br/>Colorlight_i9 + FPGA_INT (PB2)"]
     end
 
-    subgraph BG_LOOP ["Background Superloop (100 Hz Tick)"]
-        PD_SM["USB-PD 3.1 EPR State Machine<br/>(I2C1 to HUSB239 / TPS26750)"]
-        EPR_KA["EPR Keep-Alive Watchdog<br/>(Every 250 ms)"]
-        BUCK_CTRL["GaN Buck Soft-Start &<br/>Thermal Monitor"]
-        PD_SM --> EPR_KA --> BUCK_CTRL
+    subgraph BG_LOOP ["Superloop & UCPD1 Stack"]
+        PD_SM["UCPD1 (PB4/PB6 + PA9/PA10 DBCC)<br/>DisableUCPDDeadBattery() & PDO Negotiation"]
+        ARB_SM["Source Arbiter<br/>(BUCK_EN PA7; LM74700 Autonomous)"]
+        DVS_SM["Internal DVS DAC (PA5 DAC1_OUT2)<br/>R_DAC1 (56k) -> LM5137F-Q1 BUCK_FB"]
+        PD_SM --> ARB_SM --> DVS_SM
     end
 ```
 
-### 3.1 Furniture Module 1: USB-PD 3.1 EPR Negotiation & Power Source Arbiter (`usb_pd_epr.c`)
-1. **Cold-Boot Initialization (`t < 2 ms`)**:
-   - The `PY32F003` is powered from the always-on $+3.3\text{V}$ auxiliary LDO generated directly by the USB-PD controller (`HUSB239` / `TPS26750`) as soon as a USB-C power cable is attached, *before* the main GaN buck stage is enabled (`BUCK_EN = 0`).
+### 3.1 Native `UCPD1` USB-PD Negotiation & Source Arbitration (`usb_pd_epr.c`)
+1. **Cold-Boot Initialization & Dead-Battery Handoff**:
+   - `U_MCU1` is powered from `+3.3V_ALWAYSON` (`U_3V3_BUCK1` `TPSM5601R5SRDAR` fed via `D_LDO_OR1` `+48V_XT60` and `D_LDO_OR2` `+5V_FPGA` — where `+5V_FPGA` is ORed by `U_SYS_OR1..3` `MAX40203AUK+T` from `+5V_SYS_BUCK`, `+5V_USB_DATA`, and `+5V_DIRECT_PROTECTED`).
+   - On a pure USB-C PD cold boot (`+3.3V_ALWAYSON = 0 V`), `U_TPD1` (`TPD4S480`, `VPWR = 0`) asserts internal `Rd` via `RPD_G1/RPD_G2` (`PD_C_CC1/2`) and `U_PD_IDEAL1` (`EN` tied directly to `ANODE`) turns on `Q_PD1` autonomously so VBUS powers `D_LDO_OR1` -> `U_3V3_BUCK1` -> `U_MCU1`. As `+3.3V_ALWAYSON` rises, `U_TPD1` releases its internal `Rd` and closes its CC pass FETs; STM32G431's hardware dead-battery resistors on `PA9/PA10` (`UCPD1_DBCC1/2` tied to `PB6/PB4`) hold `Rd` without glitching VBUS until firmware initializes `UCPD1` active `Rd` and calls `HAL_PWREx_DisableUCPDDeadBattery()` (`PWR->CR3 |= PWR_CR3_UCPD1_DBDIS`).
+   - Hardware `100 kΩ` pull-down `R_BUCK_EN_PD1` guarantees `BUCK_EN = 0` (`PA7`) throughout reset.
 2. **PDO Evaluation & Contract Selection**:
-   - Upon receiving `PD_IRQ_N` (Source Capabilities received), the MCU reads the advertised Source PDOs (Standard Power Range $5\text{V}..20\text{V}$) and EPR AVS/Fixed PDOs ($28\text{V}$, $36\text{V}$, $48\text{V}$ up to $5\text{A} = 240\text{W}$) over `I2C1`.
-   - It selects the highest power profile supported by the attached brick:
-     - **$240\text{W}$ EPR (`48V @ 5A`)** $\rightarrow$ `P_budget = 228W` continuous ($95\%$ buck efficiency $\implies 45.6\text{A}$ at $+5.0\text{V}$).
-     - **$140\text{W}$ EPR (`28V @ 5A`)** $\rightarrow$ `P_budget = 133W` continuous ($26.6\text{A}$ at $+5.0\text{V}$).
-     - **$100\text{W}$ SPR (`20V @ 5A`)** $\rightarrow$ `P_budget = 95W` continuous ($19.0\text{A}$ at $+5.0\text{V}$).
-     - **$65\text{W}$ SPR (`20V @ 3.25A`)** $\rightarrow$ `P_budget = 61W` continuous ($12.2\text{A}$ at $+5.0\text{V}$).
-   - If `EXT_5V_SENSE` (`PA12`) is HIGH (indicating the external stage $+5\text{V}$ supply is connected), the MCU sets `P_budget = 800W` (`160A` ceiling).
+   - When a USB-C source attaches (`PD_CC1`/`PD_CC2` on `PB6`/`PB4` via `TPD4S480RUKR`), the internal `UCPD1` stack evaluates advertised Source PDOs (SPR $5\text{V}..20\text{V}$ and EPR up to $48\text{V} @ 5\text{A} = 240\text{W}$):
+     - **$240\text{W}$ EPR (`48V @ 5A`)** $\rightarrow$ `P_budget` set for EPR buck operation (`LM5137F-Q1` supports up to `300 W` / `60 A @ 5 V` when fed by an unconstrained XT60 battery).
+     - **$140\text{W}$ EPR (`28V @ 5A`) / $100\text{W}$ SPR (`20V @ 5A`) / $65\text{W}$ SPR (`20V @ 3.25A`)** $\rightarrow$ caps `ABL_GLOB_SCALE` in FPGA telemetry to keep input draw within the negotiated PD brick limit.
+     - **$5\text{V}$ USB-C Host / Laptop**: Do **not** pull power via `U_BUCK1` (`BUCK_EN = 0`); laptop remains a data host (`PD_USB_DP/DM` `PA11/PA12`), and if an XT60 battery is present or hot-plugged, `U_PD_IDEAL1` hardware reverse-blocks `Q_PD1` automatically.
+   - If `EXT_5V_SENSE` (`PA1`) shows an active `J_5V_EXT1` (`MR60PW-M`) supply and `EXT_5V_FAULT` (`PA4`) is deasserted, `U_MCU1` enforces **MR60 priority** (`BUCK_EN = 0`).
 3. **Soft-Start & EPR Keep-Alive**:
-   - Once the PD `PS_RDY` status bit is confirmed and $V_{\text{BUS}}$ is within $\pm 5\%$ of target, the MCU asserts `BUCK_EN = 1` (`PB5`) to soft-start the `3x TI LMG708B0` GaN buck phases.
-   - In EPR mode ($>20\text{V}$), the USB-PD 3.1 specification requires periodic communication within $t_{\text{EPRSourceKeepAlive}}$ ($0.5\text{ s}$ max); the MCU's $250\text{ ms}$ timer verifies `HUSB239` / `TPS26750` EPR heartbeat status and re-arms if needed.
+   - Only after `VBUS_XT60_SENSE` (`PB1`), `PD_VBUS_SENSE` (`PA3`), `EXT_5V_SENSE` (`PA1`), and `PD_FLT_N` (`PB9`) clear all interlocks (see [`POWER_MANAGEMENT_FLOWCHART.md`](../LEDJacket_PCB/CentralController/POWER_MANAGEMENT_FLOWCHART.md)) does firmware assert `BUCK_EN = 1` (`PA7`), checking `BUCK_PG` (`PA6`).
+   - In EPR mode ($>20\text{V}$), the firmware maintains periodic USB-PD 3.1 `SourceKeepAlive` messaging over `UCPD1`.
 
-### 3.2 Furniture Module 2: GaN Buck Current Sense & Fast Hardware Clamp (`buck_monitor.c`)
-- **`ADC1` Continuous Scan Mode (`20 kHz`)**:
-  - Samples `ADC_IN0` (`PA0`, `BUCK_IMON`), `ADC_IN11` (internal MCU temperature sensor), and `ADC_IN12` (internal $1.20\text{V}$ bandgap reference `VREFINT`).
-  - Converts `BUCK_IMON` into milliamps using supply-independent integer math referenced against `VREFINT`.
+### 3.2 Output Current Monitoring & Hardware Clamp (`buck_monitor.c`)
+- **`ADC` Continuous Scan Mode**:
+  - Samples `LED_IOUT_SENSE` (`PB11`, fed by `U_CURR1` `ACS772ECB-250U-PFF-T` scaled by `4.7k / (4.7k + 10k) = 0.6803×` across `0..250 A`), `PD_VBUS_SENSE` (`PA3`), `VBUS_XT60_SENSE` (`PB1`), `EXT_5V_SENSE` (`PA1`), `5V_LEDS_SENSE` (`PF0`), and `5V_FPGA_SENSE` (`PF1`), calibrated against internal `VREFINT`.
 - **Two-Stage Over-Current Protection**:
-  - **Soft Warning ($I_{\text{buck}} > 0.90 \times I_{\text{limit,5V}}$)**: Asserts `FAST_THROTTLE` (`PA1 = 1`) to the FPGA. On the very next clock cycle, the FPGA caps `GLOB_SCALE` to $80\%$ of its current value and steps it down until `FAST_THROTTLE` clears.
-  - **Hard Emergency ($I_{\text{buck}} > 1.05 \times I_{\text{limit,5V}}$ for $> 200\,\mu\text{s}$)**: Transmits an emergency `GLOB_SCALE = 0x10` override packet to the FPGA so the next `Chain-Train` broadcast immediately dims all nodes before the USB-PD brick's internal $2–5\text{ ms}$ hardware OCP trips.
+  - **Soft Warning ($I_{\text{out}} > 0.90 \times I_{\text{limit}}$)**: Signals the FPGA via `FPGA_INT` (`PB2`) / SPI telemetry so `ABL` steps down `GLOB_SCALE`.
+  - **Hard Emergency**: If over-current persists or `PD_FLT_N`/`EXT_5V_FAULT`/`!BUCK_PG` asserts, firmware immediately commands `GLOB_SCALE` reduction and drops `BUCK_EN` (`PA7`) to protect the upstream source.
 
-### 3.3 Furniture Module 3: Torso Reference IMU Driver (`torso_imu.c`)
-- **Identical Silicon & Driver to Sleeve `IMUNode`s**:
-  - The Central Controller mounts an `LSM6DSV16X` (`U_IMU1`) on `SPI1` (`PA4..PA7`).
-  - At boot, `torso_imu_init()` configures the `LSM6DSV16X` at $240\text{ Hz}$ (or $480\text{ Hz}$) with the hardware **Sensor Fusion Low Power (`SFLP`)** DSP enabled to output:
-    1. **Game Rotation Vector Quaternion** `(qw, qx, qy, qz)` converted to signed 16-bit fixed-point (`Q14`, where $1.0 = 16384$).
-    2. **Linear Acceleration** `(ax, ay, az)` in `mg` (gravity subtracted by hardware `SFLP`, used by the Phone to drive bounce/impact reactive shaders when the wearer jumps or dances!).
-
-### 3.4 Furniture Module 4: Dynamic Voltage Scaling (DVS) Closed-Loop Controller (`dvs_controller.c`)
-The 1010 addressable RGB LEDs (`TZ-H1010` / `XL-1010RGBC-WS2812B-S`) regulate current using internal linear constant-current sinks. The forward voltage drops are $V_{F,R} \approx 1.9\text{V}$, $V_{F,G} \approx 2.9\text{V}$, and $V_{F,B} \approx 3.1\text{V}$. With a linear sink dropout $V_{\text{drop}} \approx 0.3\text{V}$, the required local node compliance supply is only $\sim 3.40\text{V}–3.50\text{V}$. 
-- **The Heat Problem at Fixed 5.0V**: Supplying a static $+5.0\text{V}$ forces the internal linear sinks to dissipate $(5.0\text{V} - V_F) \times I_{\text{LED}}$ as pure heat into the garment fabric—wasting up to $40\%–60\%$ of total battery power in the fabric!
-- **The Cable Sag Constraint**: Ribbon cable resistance causes cumulative IR-drop down the daisy chains. Under heavy LED load, the tail node (Slot $K-1$, at the end of each chain) experiences the largest voltage sag: $V_{\text{tail}} = V_{\text{buck}} - \Delta V_{\text{chain\_sag}}$.
-- **Hardware Margin Control (`I2C1`)**:
-  - The MCU adjusts the GaN buck converter output voltage $V_{\text{buck}} \in [3.50\text{V}, 5.00\text{V}]$ in fine $25\text{ mV}$ increments (61 discrete steps) by writing to an I2C voltage margin trim DAC / digital potentiometer (e.g. `MCP4725` / `MCP4551` on `I2C1` `PB6/PB7`) that injects current into the buck feedback divider node $V_{\text{FB}}$.
-- **Closed-Loop DVS Algorithm (Runs at $50\text{ Hz}$ in Superloop)**:
-  1. **Input Telemetry**: The MCU receives the lowest measured tail node voltage $V_{\text{min,tail}} = \min_{c} \{ V_{\text{tail}}(c) \}$ and `UV_WARN` flags reported by the FPGA's prioritized tail polling engine.
-  2. **Target Headroom Setpoint**: $V_{\text{target,tail}} = 3.50\text{V}$ (configurable between $3.40\text{V}$ and $3.80\text{V}$ via Phone app).
+### 3.3 Dynamic Voltage Scaling (DVS) Closed-Loop Controller (`dvs_controller.c`)
+The addressable RGB LEDs regulate current using internal linear constant-current sinks ($V_{F,R} \approx 1.9\text{V}$, $V_{F,G} \approx 2.9\text{V}$, $V_{F,B} \approx 3.1\text{V}$), requiring only $\sim 3.40\text{V}–3.50\text{V}$ compliance at each node.
+- **The Heat Problem at Fixed 5.0V**: Supplying a static $+5.0\text{V}$ forces the internal linear sinks to dissipate $(5.0\text{V} - V_F) \times I_{\text{LED}}$ as heat into the garment.
+- **The Cable Sag Constraint**: Under heavy load, the tail node experiences $V_{\text{tail}} = V_{\text{buck}} - \Delta V_{\text{chain\_sag}}$.
+- **Hardware Margin Control (Internal `DAC1_OUT2` on `PA5` -> `DAC_VOUT` -> `R_DAC1 56 kΩ` -> `BUCK_FB`)**:
+  - `U_MCU1` adjusts `U_BUCK1` (`LM5137F-Q1`, `f_SW = 250 kHz` per phase) output voltage across the target operating window (`4.986 V` nominal / stepped down toward $\ge 3.5\text{ V}$ when lightly loaded) by writing DAC codes directly to integrated **`DAC1` Channel 2 (`PA5`)** injected through `R_DAC1 = 56 kΩ` into `BUCK_FB` (external `U_DAC1` removed).
+- **Closed-Loop DVS Algorithm**:
+  1. **Input Telemetry**: Reads minimum tail node voltage $V_{\text{min,tail}}$ from the `Colorlight_i9` FPGA over `SPI` (`PB12..15`).
+  2. **Target Headroom Setpoint**: $V_{\text{target,tail}} = 3.50\text{V}$ (configurable).
   3. **Error Calculation & Step Integration**:
      $$e(t) = V_{\text{target,tail}} - V_{\text{min,tail}}$$
-     - If $e(t) > 0$ (tail node is below target, e.g. sag increased): Step $V_{\text{buck}}$ UP by $+25\text{ mV}$ (or $+100\text{ mV}$ if $e(t) > 150\text{ mV}$).
-     - If $e(t) < -50\text{ mV}$ (tail node has extra headroom, e.g. scene dimmed): Step $V_{\text{buck}}$ DOWN by $-25\text{ mV}$ with a 100 ms debounce to avoid hunting.
-  4. **Fast Feedforward Sag Anticipation**:
-     - When the FPGA increases `GLOB_SCALE` or $I_{\text{buck}}$ spikes ($\Delta I > 5\text{A}$ in $1\text{ ms}$ on `PA0`), the MCU immediately steps $V_{\text{buck}}$ up in feedforward anticipation:
-       $$\Delta V_{\text{FF}} = \text{clamp}\big(\Delta I_{\text{buck}} \times R_{\text{cable,eff}}, \; 0\text{V}, \; 0.8\text{V}\big)$$
-       This raises $V_{\text{buck}}$ *before* the tail nodes sag, eliminating transient color shifts.
-  5. **Emergency Fast Under-Voltage Boost**:
-     - If any node reports an under-voltage warning (`UV_WARN = 1`, $V_{\text{node}} < 3.40\text{V}$), the MCU bypasses rate limits and boosts $V_{\text{buck}}$ by $+250\text{ mV}$ within $< 2\text{ ms}$.
-  6. **Slew-Rate Limiting**:
-     - Maximum downward slew rate is bounded to $\le 2.5\text{ V/s}$ ($25\text{ mV} / 10\text{ ms}$) to prevent inductor/capacitor ringing on long power harness traces.
+     - If $e(t) > 0$: Step $V_{\text{buck}}$ UP cleanly.
+     - If $e(t) < -50\text{ mV}$: Step $V_{\text{buck}}$ DOWN gently with debounce to avoid hunting.
+  4. **Fast Feedforward & Under-Voltage Boost**:
+     - Boost $V_{\text{buck}}$ immediately on sharp `LED_IOUT_SENSE` (`PB11`) current steps or `UV_WARN` flags, while slew-limiting downward transitions to avoid inductor/capacitor ringing.
 
 ---
 
-## 4. How the Central Controller MCU Sends IMU & Power Data Back to the FPGA and Phone
+## 4. FPGA Telemetry Link (`U_MCU1` <-> `Colorlight_i9`)
 
-To ensure the Torso IMU sample is time-aligned with the 4 Sleeve `IMUNode` samples, the FPGA and Central Controller MCU use a synchronized **$200\text{ Hz}$ ($5.0\text{ ms}$) / $400\text{ Hz}$ ($2.5\text{ ms}$) UART Frame Exchange** at **$3.000\text{ Mbps}$** on `PF0`/`PF1`:
+`U_MCU1` exchanges power status (`VBUS_MV`, `IBUS_MAX_MA`, `LED_IOUT_SENSE`, active input source flags, `5V_LEDS_SENSE`, `5V_FPGA_SENSE`, fault flags) and receives minimum tail-node voltage `VMIN_TAIL_MV` + `ABL_GLOB_SCALE` with the `Colorlight_i9` FPGA over `SPI` (`PB12..PB15`, interrupt line `FPGA_INT` `PB2`). A separate transmit-only UART (`PA2` `MCU_TX_DEBUG` -> `J_DBG1`) provides live serial diagnostics.
 
-### 4.1 Synchronized Trigger & Bidirectional Exchange (`FPGA <-> MCU`)
-1. **Downstream Trigger from FPGA (`FPGA -> MCU`, 6 Bytes)**:
-   Every $5.0\text{ ms}$, the FPGA sends a 6-byte trigger frame to the Central Controller MCU over `FPGA_UART_RX` (`PF1`):
-   - `[0] SYNC = 0xA5`
-   - `[1..2] VMIN_TAIL_MV` (uint16_le: minimum tail-node voltage across all 70 chains, in mV)
-   - `[3] VMIN_TAIL_CHAIN` (uint8_t: ID 0..69 of the chain with the lowest tail voltage)
-   - `[4] ABL_GLOB_SCALE` (uint8_t: active FPGA brightness scaling factor 0..255)
-   - `[5] CRC8`
-2. **Upstream Response from MCU (`MCU -> FPGA`, 28 Bytes)**:
-   The Central Controller MCU immediately latches its latest `LSM6DSV16X` quaternion, ADC power readings, and active buck output voltage $V_{\text{buck}}$, transmitting a **28-byte `RSP_CC_STATUS` frame** via `USART1_TX` DMA ($93.3\,\mu\text{s}$ wire time at $3.0\text{ Mbps}$):
+---
 
-```text
-+---------------------------------------------------------------------------------------------------+
-|                   CENTRAL CONTROLLER MCU -> FPGA TELEMETRY FRAME (28 Bytes @ 200 Hz)              |
-+-------------+---------------+---------------------------------------------------------------------+
-| Byte Offset | Field Name    | Description                                                         |
-+-------------+---------------+---------------------------------------------------------------------+
-| 0           | SYNC          | 0x55 (Auto-Baud / Frame Lock)                                       |
-| 1           | OPCODE        | 0x61 (RSP_CC_STATUS)                                                |
-| 2           | SEQ_NUM       | Rolling sequence number (0..255)                                    |
-| 3           | PWR_FLAGS     | [0]=PD_READY, [1]=EPR_MODE, [2]=EXT_5V, [3]=OCP_WARN, [4]=DVS_ACTIVE|
-| 4..5        | VBUS_MV       | uint16_le: Negotiated USB-PD Input Voltage in mV (e.g. 48000 = 48V)|
-| 6..7        | IBUS_MAX_MA   | uint16_le: Negotiated USB-PD Current Limit in mA (e.g. 5000 = 5.0A) |
-| 8..9        | BUCK_IMON_10MA| uint16_le: Live Measured Buck Output Current in 10 mA steps (0..250A)|
-| 10..11      | VBUCK_OUT_MV  | uint16_le: Active GaN Buck Output Voltage in mV (3500..5000 mV)     |
-| 12          | CC_TEMP_C     | int8_t: Central Controller PCB / Buck Temperature in deg C          |
-| 13          | THERM_SCALE   | uint8_t: Recommended Buck Thermal Scale (0..255, 255 = 100%)        |
-| 14..15      | TORSO_QW      | int16_le: Torso Quaternion W (Q14 fixed-point: -16384..+16384)      |
-| 16..17      | TORSO_QX      | int16_le: Torso Quaternion X (Q14 fixed-point: -16384..+16384)      |
-| 18..19      | TORSO_QY      | int16_le: Torso Quaternion Y (Q14 fixed-point: -16384..+16384)      |
-| 20..21      | TORSO_QZ      | int16_le: Torso Quaternion Z (Q14 fixed-point: -16384..+16384)      |
-| 22..23      | TORSO_AZ_MG   | int16_le: Vertical Linear Acceleration (jump/beat impact in mg)     |
-| 24..25      | DVS_SAVED_W   | uint16_le: Estimated Linear Driver Heat Dissipation Saved in 0.1 W  |
-| 26..27      | CRC16         | uint16_le: CRC-16/CCITT (poly 0x1021) over Bytes 0..25              |
-+---------------------------------------------------------------------------------------------------+
-```
+## 5. Power & Protection Firmware Safety Rules (`STM32G431CBU6` / `U_MCU1`)
 
-### 4.2 End-to-End Path to the Phone
-1. At $T = 0\,\mu\text{s}$, the FPGA sends `CMD_IMU_POLL` on `IMU_BUS` (to the 4 sleeve `IMUNode`s) and `0xA5` on `MCU_UART` (to the Central Controller `PY32F003`).
-2. By $T = 80\,\mu\text{s}$, the FPGA has received the 24-byte `RSP_CC_STATUS` frame from the Central Controller `PY32F003` (updating its `ABL` power budget registers and latching `IMU0_TORSO`).
-3. By $T = 340\,\mu\text{s}$, the FPGA has received all 4 TDMA `RSP_IMU_DATA` frames from the sleeve `IMUNode`s (`IMU1..IMU4`).
-4. At $T = 345\,\mu\text{s}$, the FPGA packs `IMU0_TORSO` + `IMU1..IMU4` + `VBUS_MV` + `IBUS_MAX_MA` + `BUCK_IMON` + the latest round-robin `TriangleNode` temperature into the **64-byte Upstream USB Telemetry Packet** (defined in [`PHONE_AND_USB_PROTOCOL.md`](./PHONE_AND_USB_PROTOCOL.md#5-upstream-telemetry-protocol-fpga--phone-bulk-in)) and pushes it to the Phone via the `FT2232H` Synchronous FIFO with `SIWU#` asserted!
+> **CRITICAL HARDWARE-ASSISTED SAFETY INTERLOCKS**: `U_PD_IDEAL1` (`LM74700QDBVRQ1`) provides autonomous forward conduction (`EN=ANODE`) and `< 1 µs` unidirectional blocking on `+48V_USB_PD`, while `U_BUCK1` and `J_5V_EXT1` (`Q1..Q4`) share `+5V_DIRECT_PROTECTED`, and `+48V_XT60` must be protected against brownout oscillation. Follow the full sequence in [`POWER_MANAGEMENT_FLOWCHART.md`](../LEDJacket_PCB/CentralController/POWER_MANAGEMENT_FLOWCHART.md):
+
+1. **Enable Active `UCPD1` `Rd` and Disable Dead-Battery `Rd` After Boot (`HAL_PWREx_DisableUCPDDeadBattery()`)**:
+   - Upon waking from USB-C PD cold start, initialize `UCPD1` active `Rd` on `PB4/PB6` and immediately call `HAL_PWREx_DisableUCPDDeadBattery()` (`PWR->CR3 |= PWR_CR3_UCPD1_DBDIS`) per ST AN5225 so `PA9/PA10` (`DBCC1/2`) stop loading `CC1/CC2` with parallel passive pull-downs before PD communication begins.
+2. **Maintain Hardware Safe-Off During Boot (`BUCK_EN = 0`)**:
+   - `PA7` (`BUCK_EN`) has an external `100 kΩ` pull-down (`R_BUCK_EN_PD1`). Firmware must sample `PD_VBUS_SENSE` (`PA3`), `VBUS_XT60_SENSE` (`PB1`), `EXT_5V_SENSE` (`PA1`), `EXT_5V_FAULT` (`PA4`), and `PD_FLT_N` (`PB9`) before asserting `BUCK_EN = 1`.
+3. **Never Enable `U_BUCK1` (`BUCK_EN = 1`) While Direct `5 V` (`J_5V_EXT1`) Is Active**:
+   - If `EXT_5V_SENSE` (`PA1`) detects an active `MR60PW-M` external 5 V supply and `EXT_5V_FAULT` (`PA4`) is HIGH (no fault), keep `BUCK_EN = 0` so `LM5137F-Q1` and `J_5V_EXT1` cannot fight on `+5V_DIRECT_PROTECTED`. Configure `PA1` with an ADC Analog Watchdog (`AWD`) so `BUCK_EN` drops in `< 10 µs` on hot-plug (beating `LTC4365`'s startup debounce).
+4. **Treat `5 V` USB-C Host/Laptop Attachments Strictly as Data + Logic Wake-Up**:
+   - If `PD_VBUS_SENSE` (`PA3`) $\approx 5\text{ V}$ (`UCPD1` attached to a laptop or non-PD 5 V port), keep `BUCK_EN = 0` unless an independent XT60 battery (`>= 14 V`) is driving `+48V_XT60`. Whenever `+48V_XT60 > 5 V`, `U_PD_IDEAL1` hardware reverse-blocks `Q_PD1` automatically, protecting the laptop while `STM32G431` enumerates on `PA11/PA12`.
