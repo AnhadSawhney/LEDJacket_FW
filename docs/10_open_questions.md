@@ -69,6 +69,50 @@ Recommendation: start with A and measure battery life with the real app. If it i
 
 A related point for whichever option: Android's USB host API works the same in all of them, so nothing in the app or protocol plan depends on this choice.
 
+#### H7a. How much power the phone needs (Pixel 11 Pro)
+
+These are estimates from typical figures for this class of phone, not measurements. The Pixel 11 Pro battery is about 4,850 mAh, roughly 18.8 Wh. The first app experiment should log battery current (Android `BatteryManager` reports it) to replace this table.
+
+| Phone state | Estimated draw | Battery life with no charging |
+| :--- | :-: | :-: |
+| Screen off in pocket: render at 640x360, pack, USB host at high speed, basic music analysis (beat, bands, onset) | 2 to 3 W | 6 to 9 h |
+| Same plus machine-learning stem separation running continuously | 4 to 6 W | 3 to 4.5 h |
+| Same plus screen on with the dashboard | 5 to 7.5 W | 2.5 to 3.5 h |
+| Extra today: the phone also powers the controller logic over VBUS whenever its 5 V is the higher of the two inputs | up to about 1 to 2 W | |
+
+Target for "does not lose charge": the port must deliver at least **5 V at 1.5 A (7.5 W)**, and 5 V at 2 A (10 W) gives margin. Plain 5 V is enough; no higher PD voltage is needed. Two cautions: a phone in a warm pocket under load will throttle charging by itself above roughly 40 °C battery temperature, and once the phone is the power sink the "extra" row disappears.
+
+#### H7b. Simplest circuit, weighed against the existing bill of materials
+
+The STM32G474 has a single USB PD interface and the power port already uses it, so the MCU cannot run the data port with no added part. The smallest change found is **one new unique part**:
+
+| Item | Part | On the bill of materials today? |
+| :--- | :--- | :-: |
+| PD controller on the data port's CC1 and CC2 | **LDR6028** (Legendary, SOP-8). Made for exactly this: it sources 5 V to the phone, then sends the data role swap by itself so the phone becomes host while charging. No firmware, no I2C | **NEW** (the only new part) |
+| VBUS switch with reverse blocking | LM66200DRLR, one channel used. 2.5 A, 40 mΩ, active-low `ON` pin, blocks current when VBUS is higher than its input | Yes (U34, U42 use it) |
+| Over-current protection | 2 A PTC, two in parallel so they do not sit at their hold current when warm | Yes (port fuses) |
+| Decoupling and pull resistors | 10 µF, 100 nF, 10 kΩ | Yes |
+| Remove | R60 and R63, the two 5.1 kΩ CC pull-downs. The LDR6028 takes over both CC pins | |
+
+Wiring:
+
+1. LDR6028 `CC1`/`CC2` to J38 CC1/CC2. `VDD` from the 3.3 V or 5 V logic rail, `PDLDO` to its capacitor.
+2. 5 V source: the LED buck output, tapped ahead of the ACS772 current sensor, through the two PTCs into LM66200 `VIN1` (tie `VIN2` to ground), `VOUT` to `+5V_USB_DATA`. The 1.5 A logic buck (TPSM5601R5) is too small to share. The LED rail is present whenever the jacket runs, which is exactly when the phone needs charging. This requires the LED rail to stay between 4.75 and 5.5 V; if the DAC trim is ever used to lower it, the phone stops charging.
+3. LDR6028 `VBEN` to LM66200 `ON`, so VBUS is only driven after a phone attaches. `VDET0` senses that the 5 V source is present.
+4. D6 can stay. It lets a laptop still power the logic during bring-up, and the LM66200 blocks back-feed into the LED rail.
+
+Things that are not known and must be tried on a bench before any board change:
+
+- The LDR6028 datasheet is thin: no application circuit, `VBEN` polarity is not stated (an inverter from existing parts may be needed between it and `ON`), and its advertised current is not stated. It is a single-source part, stocked by LCSC.
+- Behaviour with a laptop as host on the same port. The LDR6028 will try to source 5 V to the laptop and then swap data roles. This should work but must be tested, since the Windows development harness uses this port.
+- Whether the Pixel accepts the swap and keeps high-speed data to the FT2232H stable while charging.
+
+**Cheapest proof:** the common "OTG plus charging" USB-C adapters are built on this chip family. Buying one and running Pixel 11 Pro, adapter, controller data port, with 5 V fed into the adapter, tests all three unknowns with no board change (this is option B above). If it works, the same chip goes on the board at the next revision.
+
+Fallback if the LDR6028 disappoints: an FUSB302B on the STM32's I2C2 with a second PD stack instance. Also one new part, fully documented and multi-sourced, but it costs significant MCU firmware. TI TPS25750 class controllers work too but bring more parts and a configuration image. The STUSB4700 cannot do the data role swap.
+
+This is a board change, and the controller bill of materials is recorded as final, so it is Anhad's call (decision F10).
+
 ## 10.2 Decisions
 
 | # | Decision | Recommendation |
@@ -82,6 +126,7 @@ A related point for whichever option: Android's USB host API works the same in a
 | F7 | Adjustable LED rail voltage | Defer. Fixed 5 V first |
 | F8 | Which branch autonomous runs commit to | A branch per run, merged by Anhad |
 | F9 | The November drafts | Moved to `docs/superseded/`. Delete when no longer useful |
+| F10 | Phone charging through the data port: add an LDR6028 (one new part) plus existing LM66200 and PTCs | Buy an LDR6028-based OTG charging adapter and test with the Pixel first. Add to the board only if that works and measured battery life is not enough |
 
 ## 10.3 Information needed before the node run
 
