@@ -1,0 +1,10 @@
+.tools/
+.pio/
+build/
+*.bit
+*.config
+*.json.tmp
+__pycache__/
+sim_build/
+*.vcd
+*.fst
