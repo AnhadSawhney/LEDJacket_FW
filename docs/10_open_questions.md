@@ -29,13 +29,45 @@ High baud rates depend on keeping the internal oscillator on frequency by measur
 
 132 LEDs at 15 mA is 1.98 A against a 2 A fuse per port. The firmware plan adds a per-node current ceiling so no single sender can trip a fuse, and the app shapes brightness per chain. Real per-channel and idle currents are measured in stage 2 of the node run.
 
-### H6. FIFO clock pin
+### H6. FIFO clock pin: resolved, no issue
 
-The FT2232H's 60 MHz clock enters the FPGA on ball J20. The trial build routed it onto a global clock network, but whether J20 is a dedicated clock input has not been checked against the ECP5 pin list. If it is not, timing at the FIFO interface needs care (still workable at 60 MHz).
+The FT2232H's 60 MHz clock enters the FPGA on ball J20. Checked against the ECP5 pin database (Project Trellis, LFE5U-45F, CABGA381): J20 is `PCLKT2_0`, the true side of a dedicated primary clock input in bank 2. The clock reaches the global clock network directly, which is what the trial build did. Nothing to change.
 
-### H7. The phone is not charged through the data port
+For reference, the module's own oscillator pin on Colorlight boards is P3, which the database lists as a PLL input (`LLC_GPLL0T_IN`). Still to be confirmed against the i9 v7.2 pinout before use.
 
-The data port powers the controller's logic from the host and does not feed power back. The original brief wanted the phone to charge at low power while connected. As built, the phone runs on its battery. Noted in the app plan as well.
+Side note from the same lookup: the receive line and the global driver-enable (balls W1 and V1) are dual-purpose configuration pins in bank 8. They are ordinary I/O once the FPGA has loaded, but for the fraction of a second while it is configuring they are not under gateware control. The 10 kΩ on the driver-enable net and the shift registers' output-enable keep the buses quiet during that time; worth a look with a scope at first power-up.
+
+### H7. Charging the phone while it drives the jacket
+
+**As built, the phone cannot charge through the data port.** The port has 5.1 kΩ pull-downs on both CC pins and nothing else, which declares the controller a power sink and a USB device. The phone therefore supplies 5 V and acts as host. The controller uses that 5 V only to run its logic, through a diode.
+
+Why it is not a simple fix: on USB-C the default pairing is fixed. The side that supplies power is the host; the side that takes power is the device. The jacket needs the opposite combination: phone takes power **and** is host (the FT2232H can only ever be a device). The only standard way to get that is USB Power Delivery messaging:
+
+1. The controller's port advertises itself as a power source (pull-ups on CC instead of pull-downs) and supplies 5 V on VBUS. The phone attaches as a sink and starts charging. At this moment the controller is nominally the host.
+2. The controller sends a PD **data role swap**. The phone accepts and becomes host while continuing to sink power. Android phones accept this from accessories that also support the reverse; it is how docks and charging hubs work.
+
+Hardware that would be needed on the data port (it is not there today):
+
+| Part | Purpose |
+| :--- | :--- |
+| A USB-C PD port controller able to act as source and request a data role swap (a stand-alone part such as the TPS65987 or TPS25750 family, or a CC transceiver such as the FUSB302 driven by the STM32 with a second PD stack instance) | CC pull-ups, PD messaging |
+| A 5 V VBUS power switch with current limit, fed from the system 5 V rail | Supplying the phone: 5 V at 1.5 A is 7.5 W, at 3 A is 15 W |
+| Removal of the two 5.1 kΩ pull-downs, and no longer taking logic power from this port's VBUS | The port becomes a provider instead of a consumer |
+
+Simple non-PD configuration chips cannot do this: they tie the data role to the power role.
+
+**Options that need no board change** (the controller bill of materials is final):
+
+| Option | How | Trade-off |
+| :--- | :--- | :--- |
+| A. Do nothing | Phone runs on battery | USB host plus rendering plus analysis may drain a phone in a few hours. Measure in app experiments |
+| B. A USB-C hub or adapter with charging pass-through, between phone and jacket | The adapter contains exactly the PD controller described above. Phone plugs into it; the jacket's data port plugs into its USB port; its power input is fed from a small 5 V or PD source tapped from the jacket's supply or a power bank | An extra dongle in the pocket. High-speed data passes through the hub's USB 2.0 path, so throughput should be re-measured through it. Some pass-through adapters insist on a PD charger at their input rather than plain 5 V, so the specific adapter has to be tried |
+| C. Wireless charging | A Qi pad in the phone pocket fed from the jacket's supply | No data-path impact at all. Inefficient and warm, about 5 to 10 W |
+| D. Next board revision | Add the PD source parts above to the data port | Clean, single cable. Only if the controller is ever respun |
+
+Recommendation: start with A and measure battery life with the real app. If it is not enough, B is the cheap fix and can be bought and tried in an afternoon. D is the right answer for a future revision.
+
+A related point for whichever option: Android's USB host API works the same in all of them, so nothing in the app or protocol plan depends on this choice.
 
 ## 10.2 Decisions
 
