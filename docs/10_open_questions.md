@@ -89,10 +89,12 @@ Target for "does not lose charge": the port must deliver at least **5 V at 1.5 A
 - U44, second TPSM5601R5 from the PD / XT60 rail, 5.22 V at 1.5 A.
 - U45, LM66200 picking the higher of that buck and the MR60 5 V direct rail.
 - U46, TPS25751S on the data port CC pins. Its built-in 5 V switch (3 A, current limit, reverse blocking) drives VBUS, so no separate VBUS switch is needed.
-- U47, a 24C512 EEPROM holding the TPS25751 configuration. The chip is also on the MCU I2C bus (address 0x21), so the MCU can load the configuration instead and the EEPROM can be left off.
-- New unique parts: TPS25751SRSMR, 24C512 EEPROM, 330 pF capacitor (CC filters). R60 and R63 are DNP.
+- No configuration EEPROM (Anhad, 2026-12-19). The TPS25751S is on `MCU_I2C` at target address 0x21, and the only other device there is the IMU.
+- New unique parts: TPS25751SRSMR only. The CC filter capacitors use the existing 470 pF value. R60 and R63 are DNP.
 
-Firmware consequence: the configuration image comes from TI's web tool (source and DFP at attach, 5 V PDO only, initiate and process swap to UFP). If the EEPROM is not fitted, the STM32 must push that image over I2C at boot. Open point: with only a laptop attached and the jacket unpowered, the port starts in dead-battery sink mode and then loads a source-only configuration, which may drop the laptop's power. This needs a bench check and possibly a dual-role configuration.
+**Firmware requirement (STM32G474):** with no EEPROM the TPS25751S waits in patch mode after power-up. The STM32 must push the configuration image over I2C at every boot, using the patch-burst tasks in TI's host interface manual, before the port will act as a PD source. The image comes from TI's web tool (source and DFP at attach, 5 V PDO only, initiate and process swap to UFP) and is stored in MCU flash. `I2Ct_IRQ` is not wired, so the MCU polls. Until this exists the phone will not charge from the port.
+
+Open point: with only a laptop attached and the jacket unpowered, the port starts in dead-battery sink mode with no configuration, and the STM32 then loads a source-only one, which may drop the laptop's power. This needs a bench check and possibly a dual-role configuration.
 
 The text below is the earlier LDR6028 proposal, kept for reference.
 
