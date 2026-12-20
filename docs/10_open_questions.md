@@ -84,6 +84,18 @@ Target for "does not lose charge": the port must deliver at least **5 V at 1.5 A
 
 #### H7b. Simplest circuit, weighed against the existing bill of materials
 
+**Update, 2026-12-19: implemented in the controller schematic with a different chip.** The LDR6028 is not stocked by LCSC, so the schematic (LEDJacket_PCB main, block "PHONE CHARGING" in Section 3) uses a **TI TPS25751S** instead. TI confirms this exact use (source 5 V, then swap to USB device) on its support forum. What is drawn:
+
+- U44, second TPSM5601R5 from the PD / XT60 rail, 5.22 V at 1.5 A.
+- U45, LM66200 picking the higher of that buck and the MR60 5 V direct rail.
+- U46, TPS25751S on the data port CC pins. Its built-in 5 V switch (3 A, current limit, reverse blocking) drives VBUS, so no separate VBUS switch is needed.
+- U47, a 24C512 EEPROM holding the TPS25751 configuration. The chip is also on the MCU I2C bus (address 0x21), so the MCU can load the configuration instead and the EEPROM can be left off.
+- New unique parts: TPS25751SRSMR, 24C512 EEPROM, 330 pF capacitor (CC filters). R60 and R63 are DNP.
+
+Firmware consequence: the configuration image comes from TI's web tool (source and DFP at attach, 5 V PDO only, initiate and process swap to UFP). If the EEPROM is not fitted, the STM32 must push that image over I2C at boot. Open point: with only a laptop attached and the jacket unpowered, the port starts in dead-battery sink mode and then loads a source-only configuration, which may drop the laptop's power. This needs a bench check and possibly a dual-role configuration.
+
+The text below is the earlier LDR6028 proposal, kept for reference.
+
 The STM32G474 has a single USB PD interface and the power port already uses it, so the MCU cannot run the data port with no added part. The smallest change found is **one new unique part**:
 
 | Item | Part | On the bill of materials today? |
