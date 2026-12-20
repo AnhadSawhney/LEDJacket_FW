@@ -90,14 +90,14 @@ The STM32G474 has a single USB PD interface and the power port already uses it, 
 | :--- | :--- | :-: |
 | PD controller on the data port's CC1 and CC2 | **LDR6028** (Legendary, SOP-8). Made for exactly this: it sources 5 V to the phone, then sends the data role swap by itself so the phone becomes host while charging. No firmware, no I2C | **NEW** (the only new part) |
 | VBUS switch with reverse blocking | LM66200DRLR, one channel used. 2.5 A, 40 mΩ, active-low `ON` pin, blocks current when VBUS is higher than its input | Yes (U34, U42 use it) |
-| Over-current protection | 2 A PTC, two in parallel so they do not sit at their hold current when warm | Yes (port fuses) |
+| Fixed 5 V supply for the phone | Second TPSM5601R5 with its usual passives, 1.5 A | Yes (logic buck) |
 | Decoupling and pull resistors | 10 µF, 100 nF, 10 kΩ | Yes |
 | Remove | R60 and R63, the two 5.1 kΩ CC pull-downs. The LDR6028 takes over both CC pins | |
 
 Wiring:
 
 1. LDR6028 `CC1`/`CC2` to J38 CC1/CC2. `VDD` from the 3.3 V or 5 V logic rail, `PDLDO` to its capacitor.
-2. 5 V source: the LED buck output, tapped ahead of the ACS772 current sensor, through the two PTCs into LM66200 `VIN1` (tie `VIN2` to ground), `VOUT` to `+5V_USB_DATA`. The 1.5 A logic buck (TPSM5601R5) is too small to share. The LED rail is present whenever the jacket runs, which is exactly when the phone needs charging. This requires the LED rail to stay between 4.75 and 5.5 V; if the DAC trim is ever used to lower it, the phone stops charging.
+2. 5 V source: **a second TPSM5601R5 module** (the same part and passives as the existing 1.5 A logic buck, so no new unique item), dedicated to the phone, into LM66200 `VIN1` (tie `VIN2` to ground), `VOUT` to `+5V_USB_DATA`. It gives a fixed 5 V at 1.5 A, 7.5 W, with its own current limit, so the PTCs are not needed. The LED rail is **not** usable: Anhad confirmed (2026-12-19) that it is trimmed dynamically down to about 4 V to cut LED driver dissipation. A USB source must hold 4.75 to 5.5 V, and at 4 V the phone's charger has no headroom over a 4.2 to 4.45 V battery and will stop charging. Sharing the existing logic buck would give about 5 W at best and risks browning out the FPGA, because the phone draws whatever current the port advertises.
 3. LDR6028 `VBEN` to LM66200 `ON`, so VBUS is only driven after a phone attaches. `VDET0` senses that the 5 V source is present.
 4. D6 can stay. It lets a laptop still power the logic during bring-up, and the LM66200 blocks back-feed into the LED rail.
 
@@ -126,7 +126,7 @@ This is a board change, and the controller bill of materials is recorded as fina
 | F7 | Adjustable LED rail voltage | Defer. Fixed 5 V first |
 | F8 | Which branch autonomous runs commit to | A branch per run, merged by Anhad |
 | F9 | The November drafts | Moved to `docs/superseded/`. Delete when no longer useful |
-| F10 | Phone charging through the data port: add an LDR6028 (one new part) plus existing LM66200 and PTCs | Buy an LDR6028-based OTG charging adapter and test with the Pixel first. Add to the board only if that works and measured battery life is not enough |
+| F10 | Phone charging through the data port: add an LDR6028 (one new part) plus existing LM66200 and a second TPSM5601R5 | Buy an LDR6028-based OTG charging adapter and test with the Pixel first. Add to the board only if that works and measured battery life is not enough |
 
 ## 10.3 Information needed before the node run
 
